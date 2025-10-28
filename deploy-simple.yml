@@ -1,0 +1,128 @@
+# ProbeOps Quality Gate - Simple Template
+#
+# This is a simplified version without automatic rollback.
+# Perfect for:
+# - Getting started with ProbeOps
+# - Testing your setup
+# - Applications without container orchestration
+#
+# Copy this file to: .github/workflows/deploy.yml
+
+name: Deploy with ProbeOps Quality Gate (Simple)
+
+on:
+  push:
+    branches: [main]  # Change to your branch name
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy with Quality Gate
+    runs-on: ubuntu-latest
+
+    env:
+      # Add these secrets to your GitHub repository:
+      # Settings → Secrets and variables → Actions → New repository secret
+      PROBEOPS_API_KEY: ${{ secrets.PROBEOPS_API_KEY }}
+      TARGET_URL: https://your-app.com  # CHANGE THIS to your application URL
+
+    steps:
+      # ============================================
+      # STEP 1: Get Your Code
+      # ============================================
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ============================================
+      # STEP 2: Measure Baseline Performance
+      # ============================================
+      - name: ProbeOps Baseline Check
+        run: |
+          echo "📊 Capturing baseline performance..."
+
+          # Simple curl-based performance check
+          BASELINE_TIME=$(curl -o /dev/null -s -w '%{time_total}\n' $TARGET_URL)
+          BASELINE_MS=$(echo "$BASELINE_TIME * 1000 / 1" | bc)
+
+          echo "✅ Baseline: ${BASELINE_MS}ms"
+          echo "BASELINE_MS=$BASELINE_MS" >> $GITHUB_ENV
+
+      # ============================================
+      # STEP 3: Deploy Your Application
+      # ============================================
+      # CUSTOMIZE THIS SECTION based on your deployment method:
+      # - Heroku: heroku deploy
+      # - Vercel: vercel deploy
+      # - Netlify: netlify deploy
+      # - Docker: docker build && docker push
+      # - SSH: scp files && restart service
+
+      - name: Deploy Application
+        run: |
+          echo "🚀 Deploying application..."
+
+          # Example: Deploy to a server via SSH
+          # Uncomment and customize:
+
+          # ssh user@server "cd /app && git pull && npm install && pm2 restart app"
+
+          # Or use your deployment command here:
+          # heroku deploy
+          # vercel deploy --prod
+          # kubectl apply -f deployment.yml
+
+          echo "✅ Deployment complete"
+
+      # ============================================
+      # STEP 4: Wait for Application to Start
+      # ============================================
+      - name: Wait for services
+        run: |
+          echo "⏳ Waiting for application to stabilize..."
+          sleep 30  # Adjust based on your app startup time
+
+      # ============================================
+      # STEP 5: Validate with ProbeOps
+      # ============================================
+      - name: ProbeOps Quality Gate
+        run: |
+          echo "🔍 Running ProbeOps validation..."
+
+          # Performance check
+          CURRENT_TIME=$(curl -o /dev/null -s -w '%{time_total}\n' $TARGET_URL)
+          CURRENT_MS=$(echo "$CURRENT_TIME * 1000 / 1" | bc)
+
+          echo "📊 Baseline: ${BASELINE_MS}ms"
+          echo "📊 Current:  ${CURRENT_MS}ms"
+
+          # Check if performance degraded by more than 2x
+          THRESHOLD=$(echo "$BASELINE_MS * 2" | bc)
+
+          if [ $CURRENT_MS -gt $THRESHOLD ]; then
+            echo "❌ Performance regression detected!"
+            echo "❌ Current (${CURRENT_MS}ms) exceeds threshold (${THRESHOLD}ms)"
+            exit 1
+          fi
+
+          # Content verification
+          CONTENT=$(curl -s $TARGET_URL)
+          if echo "$CONTENT" | grep -q "Expected Text"; then  # CHANGE "Expected Text"
+            echo "✅ Content verification passed"
+          else
+            echo "❌ Content verification failed"
+            exit 1
+          fi
+
+          echo "✅ All quality checks passed!"
+
+      # ============================================
+      # STEP 6: Success Message
+      # ============================================
+      - name: Deployment Success
+        if: success()
+        run: |
+          echo "🎉 =========================================="
+          echo "🎉 DEPLOYMENT SUCCESSFUL"
+          echo "🎉 =========================================="
+          echo "✅ Quality gate passed"
+          echo "🚀 Application live at: $TARGET_URL"

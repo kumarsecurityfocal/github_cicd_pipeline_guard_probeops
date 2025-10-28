@@ -1,0 +1,358 @@
+# ProbeOps Quality Gate with Automatic Rollback
+#
+# This workflow template provides:
+# - Pre-deployment baseline measurement
+# - Post-deployment validation
+# - Automatic rollback on quality gate failure
+# - Container image backup and restore
+#
+# Copy this file to: .github/workflows/deploy.yml
+# Customize the sections marked with # CUSTOMIZE
+
+name: Deploy with ProbeOps Quality Gate
+
+on:
+  push:
+    branches: [main]  # CUSTOMIZE: Change to your main branch
+  workflow_dispatch:
+    inputs:
+      demo_rollback:
+        description: 'Enable demo rollback (for testing - adds artificial delay)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  deploy:
+    name: Deploy with Quality Gate
+    runs-on: ubuntu-latest
+    environment: production
+
+    env:
+      # CUSTOMIZE: Update these values for your application
+      SERVER_USER: ${{ secrets.SSH_USER }}              # SSH username for your server
+      SERVER_HOST: ${{ secrets.SSH_HOST }}              # Your server hostname/IP
+      PROBEOPS_API_KEY: ${{ secrets.PROBEOPS_API_KEY }} # Your ProbeOps API key
+      PROBEOPS_API_URL: https://probeops.com
+      TARGET_URL: https://authlint.com                  # CUSTOMIZE: Your application URL
+
+      # Performance thresholds
+      PERF_THRESHOLD: "2.0"                             # CUSTOMIZE: Relative threshold (2.0 = 2x slower triggers rollback)
+      PERF_THRESHOLD_MS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.demo_rollback == 'true' && '100' || '' }}  # Absolute threshold for demo
+      DEMO_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.demo_rollback == 'true' && 'true' || 'false' }}
+
+    steps:
+      # ============================================
+      # STEP 1: Checkout Code
+      # ============================================
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ============================================
+      # STEP 2: ProbeOps Baseline (Before Deploy)
+      # ============================================
+      - name: ProbeOps Pre-Deployment Baseline
+        shell: bash
+        run: |
+          chmod +x .github/scripts/probeops-pipeline-guard.sh
+          .github/scripts/probeops-pipeline-guard.sh baseline
+        continue-on-error: false
+
+      - name: Save baseline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: probeops-baseline
+          path: /tmp/probeops-baseline.json
+          retention-days: 1
+
+      # ============================================
+      # STEP 3: Setup SSH Connection
+      # ============================================
+      - name: Start ssh-agent and add key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Add server to known hosts
+        shell: bash
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+      # ============================================
+      # STEP 4: Prepare Server Directory
+      # ============================================
+      - name: Create deployment directory
+        shell: bash
+        run: |
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            mkdir -p /home/$SERVER_USER/authlint  # CUSTOMIZE: Change 'authlint' to your app name
+          "
+
+      - name: Pre-clean ownership & pycache
+        shell: bash
+        run: |
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            sudo chown -R $SERVER_USER:$SERVER_USER /home/$SERVER_USER/authlint || true
+            sudo find /home/$SERVER_USER/authlint -type d -name '__pycache__' -exec rm -rf {} + || true
+          "
+
+      # ============================================
+      # STEP 5: Sync Code to Server
+      # ============================================
+      - name: Rsync code to server
+        shell: bash
+        run: |
+          rsync -az --delete \
+            --exclude '.git' \
+            --exclude 'node_modules' \
+            --exclude '.env' \
+            --exclude '.env.production' \
+            --exclude 'backend/.env' \
+            --exclude 'frontend/.env' \
+            --exclude '**/__pycache__/' \
+            --exclude '*.pyc' \
+            --exclude 'nginx/ssl/' \
+            -e "ssh -o StrictHostKeyChecking=yes" \
+            ./ "$SERVER_USER@$SERVER_HOST:/home/$SERVER_USER/authlint/"
+
+      # ============================================
+      # STEP 6: Backup Current Containers (Rollback Point)
+      # ============================================
+      - name: Backup Current Container Images
+        shell: bash
+        run: |
+          echo "💾 Backing up current container images for rollback..."
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            cd /home/$SERVER_USER/authlint
+
+            echo 'ℹ️  Creating backup: docker tag :latest → :rollback (save current version)'
+
+            # Tag current running images as 'rollback' backup
+            # CUSTOMIZE: Update container names to match your docker-compose services
+            echo '  💾 backend:latest → backend:rollback'
+            docker tag authlint-backend:latest authlint-backend:rollback || echo 'No existing backend image'
+
+            echo '  💾 frontend:latest → frontend:rollback'
+            docker tag authlint-frontend:latest authlint-frontend:rollback || echo 'No existing frontend image'
+
+            echo '  💾 auth-node:latest → auth-node:rollback'
+            docker tag authlint-auth-node:latest authlint-auth-node:rollback || echo 'No existing auth-node image'
+
+            echo ''
+            echo '✅ Current production images saved as :rollback (backup complete)'
+          "
+
+      # ============================================
+      # STEP 7: Deploy Environment Configuration
+      # ============================================
+      - name: Prepare Environment File
+        shell: bash
+        run: |
+          # Choose which environment config to deploy
+          # DEMO_MODE is set to 'true' only for workflow_dispatch with demo_rollback checkbox
+          if [ "$DEMO_MODE" == "true" ]; then
+            echo "🎬 DEMO MODE: Using .env.production.slow (FEATURE_API_DELAY_MS=100)"
+            ENV_SOURCE=".env.production.slow"
+          else
+            echo "✅ NORMAL MODE: Using production secrets (DEMO_MODE=$DEMO_MODE)"
+            # Write secret to local temp file
+            cat > /tmp/production.env << 'ENVEOF'
+          ${{ secrets.PRODUCTION_ENV }}
+          ENVEOF
+            ENV_SOURCE="/tmp/production.env"
+          fi
+
+          # Copy selected env file to server
+          scp "$ENV_SOURCE" "$SERVER_USER@$SERVER_HOST:/home/$SERVER_USER/authlint/.env"
+
+          # Set secure permissions
+          ssh "$SERVER_USER@$SERVER_HOST" "chmod 600 /home/$SERVER_USER/authlint/.env"
+
+          # Clean up local temp file if created
+          rm -f /tmp/production.env
+
+          echo "✅ Environment file deployed"
+
+      # ============================================
+      # STEP 8: Deploy New Version
+      # ============================================
+      - name: Deploy New Version
+        shell: bash
+        run: |
+          echo "🚀 Deploying new version..."
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            set -e
+            cd /home/$SERVER_USER/authlint
+
+            # Stop existing containers
+            docker compose -f docker-compose.prod.yml down  # CUSTOMIZE: Change compose file name if needed
+
+            # Build and start NEW version
+            docker compose -f docker-compose.prod.yml up -d --build
+
+            # Wait for services to start
+            sleep 20  # CUSTOMIZE: Adjust wait time based on your startup time
+
+            # Run migrations (if applicable)
+            # CUSTOMIZE: Adjust or remove based on your stack
+            docker compose -f docker-compose.prod.yml exec -T backend alembic upgrade head || echo 'Migration warning (may be okay)'
+
+            # Show status
+            docker compose -f docker-compose.prod.yml ps
+            docker compose -f docker-compose.prod.yml logs --tail=30
+          "
+
+          echo "✅ New version deployed"
+
+      # ============================================
+      # STEP 9: Wait for Stabilization
+      # ============================================
+      - name: Wait for services to stabilize
+        shell: bash
+        run: |
+          echo "⏳ Waiting 30 seconds for services to stabilize..."
+          sleep 30  # CUSTOMIZE: Adjust based on your app startup time
+
+      # ============================================
+      # STEP 10: ProbeOps Validation (Quality Gate)
+      # ============================================
+      - name: Download baseline artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: probeops-baseline
+          path: /tmp/
+
+      - name: ProbeOps Post-Deployment Validation
+        id: validation
+        shell: bash
+        run: |
+          echo "📊 =========================================="
+          echo "📊 Running Post-Deployment Validation"
+          echo "📊 =========================================="
+          echo ""
+
+          chmod +x .github/scripts/probeops-pipeline-guard.sh
+          .github/scripts/probeops-pipeline-guard.sh validate
+
+          echo ""
+          echo "📊 Validation complete - checking results..."
+        continue-on-error: true
+
+      # ============================================
+      # STEP 11: Success Path - Cleanup Rollback Images
+      # ============================================
+      - name: Cleanup old rollback images
+        if: steps.validation.outcome == 'success'
+        shell: bash
+        run: |
+          echo "🧹 Cleaning up old rollback images..."
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            cd /home/$SERVER_USER/authlint
+
+            # Remove old rollback tags (new deployment is now the current version)
+            # CUSTOMIZE: Update container names to match your services
+            docker rmi authlint-backend:rollback || true
+            docker rmi authlint-frontend:rollback || true
+            docker rmi authlint-auth-node:rollback || true
+
+            # Prune unused images
+            docker image prune -f
+
+            echo '✅ Cleanup complete'
+          "
+
+      - name: Deployment Success
+        if: steps.validation.outcome == 'success'
+        shell: bash
+        run: |
+          echo "✅ =========================================="
+          echo "✅ DEPLOYMENT SUCCESSFUL"
+          echo "✅ =========================================="
+          echo "✅ ProbeOps validation passed"
+          echo "✅ All quality checks passed"
+          echo "🚀 Application is live at $TARGET_URL"
+
+      # ============================================
+      # STEP 12: Failure Path - ROLLBACK
+      # ============================================
+      - name: Rollback on validation failure
+        if: steps.validation.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "🔄 =========================================="
+          echo "🔄 ROLLBACK TRIGGERED"
+          echo "🔄 =========================================="
+          echo "⚠️  ProbeOps validation detected issues:"
+          echo "    - Performance regression OR"
+          echo "    - Content verification failure OR"
+          echo "    - API health check failure"
+          echo ""
+          echo "🔄 Rolling back to previous version..."
+
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            cd /home/$SERVER_USER/authlint
+
+            echo '🛑 Stopping failed deployment...'
+            docker compose -f docker-compose.prod.yml down
+
+            echo '⏪ Restoring previous container images...'
+            echo 'ℹ️  Executing: docker tag :rollback → :latest (restoring old version)'
+
+            # Restore old images by re-tagging rollback versions as latest
+            # CUSTOMIZE: Update container names to match your services
+            echo '  ↩️  backend:rollback → backend:latest'
+            docker tag authlint-backend:rollback authlint-backend:latest
+
+            echo '  ↩️  frontend:rollback → frontend:latest'
+            docker tag authlint-frontend:rollback authlint-frontend:latest
+
+            echo '  ↩️  auth-node:rollback → auth-node:latest'
+            docker tag authlint-auth-node:rollback authlint-auth-node:latest
+
+            echo ''
+            echo '✅ Previous images restored as :latest (rollback complete)'
+          "
+
+          # Restore normal .env BEFORE starting containers (if demo mode)
+          if [ "$DEMO_MODE" == "true" ]; then
+            echo "📝 Restoring normal environment configuration..."
+            cat > /tmp/production.env << 'ENVEOF'
+          ${{ secrets.PRODUCTION_ENV }}
+          ENVEOF
+            scp /tmp/production.env "$SERVER_USER@$SERVER_HOST:/home/$SERVER_USER/authlint/.env"
+            ssh "$SERVER_USER@$SERVER_HOST" "chmod 600 /home/$SERVER_USER/authlint/.env"
+            rm -f /tmp/production.env
+            echo "✅ Normal .env restored (FEATURE_API_DELAY_MS removed)"
+          fi
+
+          ssh "$SERVER_USER@$SERVER_HOST" "
+            cd /home/$SERVER_USER/authlint
+
+            echo '🔄 Starting previous version with clean environment...'
+            docker compose -f docker-compose.prod.yml up -d
+
+            echo '⏳ Waiting for services to stabilize...'
+            sleep 20
+
+            echo '📊 Verifying rollback...'
+            docker compose -f docker-compose.prod.yml ps
+
+            echo '✅ Rollback complete - Previous version running'
+          "
+
+          echo ""
+          echo "❌ =========================================="
+          echo "❌ DEPLOYMENT FAILED - ROLLED BACK"
+          echo "❌ =========================================="
+          echo "✅ System restored to previous working state"
+
+          exit 1
+
+      - name: Deployment Failed
+        if: steps.validation.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "❌ Deployment failed!"
+          echo "Check logs for details"
+          exit 1
